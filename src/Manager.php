@@ -20,6 +20,26 @@ class Manager
     private array $channels = [];
 
     /**
+     * Re-entrancy guard. Building a channel logger (below) can itself
+     * trigger a log call (e.g. via Civi::settings() emitting a notice, or
+     * a bootstrap warning) before the channel is cached. Without this
+     * guard that re-entrant call recurses into getLog() again for a
+     * channel that also isn't cached yet, and so on, until memory is
+     * exhausted. When re-entered, we skip straight to a minimal logger
+     * that cannot itself trigger further logging.
+     */
+    private static bool $building = false;
+
+    /**
+     * Minimal re-entrant loggers, keyed by channel. Kept separate from
+     * $channels so a re-entrant lookup never blocks the real logger from
+     * being built and cached once the outer getLog() call completes.
+     *
+     * @var array<string, LoggerInterface>
+     */
+    private array $minimalLoggers = [];
+
+    /**
      * Find or create a logger.
      *
      * This implementation will look for a service "log.{NAME}". If none is
@@ -33,11 +53,20 @@ class Manager
      */
     public function getLog($channel = 'default'): LoggerInterface
     {
-        try {
+        if (isset($this->channels[$channel])) {
+            return $this->channels[$channel];
+        }
 
-            if (isset($this->channels[$channel])) {
-                return $this->channels[$channel];
-            }
+        if (self::$building) {
+            // Re-entrant call detected — do not recurse into the normal
+            // build path (which is what caused the re-entrancy). Hand
+            // back a minimal, self-contained stderr logger instead.
+            return $this->getMinimalLogger($channel);
+        }
+
+        self::$building = true;
+
+        try {
 
             if (!class_exists('\Monolog\Logger')) {
                 throw new \RuntimeException('error triggered before stack fully loaded');
@@ -67,9 +96,36 @@ class Manager
             $this->channels[$channel] = $logger;
 
             return $this->channels[$channel];
-            
-        } catch (\Exception $e) {
+
+        } catch (\Throwable $e) {
             return $this->getBuiltInLogger($channel);
+        } finally {
+            self::$building = false;
+        }
+    }
+
+    /**
+     * A logger that cannot recurse: no Civi::settings(), no service
+     * lookups, just a bare Monolog stream (or, failing that, a
+     * NullLogger). Used only when re-entrancy is detected.
+     *
+     * @param string $channel
+     *
+     * @return \Psr\Log\LoggerInterface
+     */
+    protected function getMinimalLogger(string $channel): LoggerInterface
+    {
+        if (isset($this->minimalLoggers[$channel])) {
+            return $this->minimalLoggers[$channel];
+        }
+
+        try {
+            $logger = new Logger($this->getChannelName($channel) . '.reentrant');
+            $logger->pushHandler(new StreamHandler('php://stderr', Level::Debug));
+            return $this->minimalLoggers[$channel] = $logger;
+        } catch (\Throwable $e) {
+            // Not cached: construction may succeed on a later attempt.
+            return new \Psr\Log\NullLogger();
         }
     }
 
@@ -99,11 +155,11 @@ class Manager
     }
 
     /**
-     * @param $channel
+     * @param string $channel
      *
      * @return \Psr\Log\LoggerInterface
      */
-    protected function getBuiltInLogger($channel): LoggerInterface
+    protected function getBuiltInLogger(string $channel): LoggerInterface
     {
         $manager = new LogManager();
         return $manager->getLog($channel);

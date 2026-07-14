@@ -13,12 +13,26 @@ use Civi\Core\Event\UnhandledExceptionEvent;
 class ExceptionHandler
 {
     /**
+     * Re-entrancy guard. If building the 'exception' channel logger
+     * itself throws (e.g. Civi::settings() failing mid-bootstrap), that
+     * throw would previously be reported as another unhandled exception,
+     * re-invoking this handler and recursing indefinitely.
+     */
+    private static bool $handling = false;
+
+    /**
      * Log an unhandled exception to stderr.
      */
     public static function handle(UnhandledExceptionEvent $event): void
     {
         $exception = $event->exception;
 
+        if (self::$handling) {
+            self::fallbackLog($exception);
+            return;
+        }
+
+        self::$handling = true;
         try {
             \Civi::log('exception')->error($exception->getMessage(), [
                 'exception_class' => get_class($exception),
@@ -29,6 +43,8 @@ class ExceptionHandler
             ]);
         } catch (\Throwable $e) {
             self::fallbackLog($exception);
+        } finally {
+            self::$handling = false;
         }
     }
 

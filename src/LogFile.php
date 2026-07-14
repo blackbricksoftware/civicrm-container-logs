@@ -15,6 +15,15 @@ class LogFile extends \Log
     private string $filename;
     private string $timeFormat = 'Y-m-d H:i:sO';
 
+    /**
+     * Re-entrancy guard. getLogger() calls Civi::log(), which can itself
+     * trigger another log() call before that channel finishes building
+     * (see Manager::$building for the matching guard on that side). If
+     * that happens, write directly to stderr rather than calling back
+     * into Civi::log() again.
+     */
+    private static bool $inLog = false;
+
     public function __construct(
         string $name,
         string $ident = '',
@@ -98,11 +107,22 @@ class LogFile extends \Log
             'file' => basename($this->filename),
         ];
 
-        try {
-            $logger = $this->getLogger();
-            $logger->log($level, $message, $context);
-        } catch (\Throwable $e) {
+        if (self::$inLog) {
+            // Re-entrant call detected — something triggered while we were
+            // still resolving the logger for a previous log() call on this
+            // request. Skip straight to the fallback instead of calling
+            // Civi::log() again.
             $this->fallbackLog($message, $level, $context);
+        } else {
+            self::$inLog = true;
+            try {
+                $logger = $this->getLogger();
+                $logger->log($level, $message, $context);
+            } catch (\Throwable $e) {
+                $this->fallbackLog($message, $level, $context);
+            } finally {
+                self::$inLog = false;
+            }
         }
 
         $this->announce(['priority' => $priority, 'message' => $message]);
